@@ -1,6 +1,8 @@
 name: include-specific-property
 on:
   workflow_dispatch:
+  push:
+    branches: [feature/tp-strategies]
 
 jobs:
   test:
