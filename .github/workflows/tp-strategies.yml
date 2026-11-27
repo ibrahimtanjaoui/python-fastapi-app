@@ -1,0 +1,35 @@
+name: include-specific-property
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false          # un échec n'annule pas les autres jobs de la matrice
+      matrix:
+        os: [ubuntu-latest]
+        node-version: [20.x, 21.x]
+        include:
+          - os: ubuntu-latest
+            node-version: 21.x
+            tag: experimental   # propriété ajoutée à la combinaison existante
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.tag == 'experimental' }}  # l'expérimental ne bloque pas
+    steps:
+      - uses: actions/checkout@v4          # ajouté : récupère le code du repo
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Show versions
+        run: |
+          node -v
+          npm -v
+          echo "OS: ${{ matrix.os }} | tag: ${{ matrix.tag || 'none' }}"
+
+      - name: Fail if experimental
+        if: matrix.tag == 'experimental'
+        run: exit 1
+
+      - run: echo "Running tests"
