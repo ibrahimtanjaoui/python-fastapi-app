@@ -12,6 +12,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     strategy:
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ['3.11', '3.12', '3.13']
@@ -36,6 +37,10 @@ jobs:
 
       - name: Run linter
         run: ruff check .
+
+      - name: Keep Ubuntu jobs active for the fail-fast comparison
+        if: runner.os == 'Linux'
+        run: sleep 60
 
       - name: Run tests
         run: python -m pytest
