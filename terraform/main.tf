@@ -27,7 +27,7 @@ resource "kubernetes_config_map" "app_config" {
   }
 
   data = {
-    APP_NAME = "api-ibrahim"
+    APP_NAME = "fastapi-starter"
     APP_ENV  = "production"
   }
 }
