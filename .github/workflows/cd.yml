@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: fastapi-production
   cancel-in-progress: false
@@ -44,20 +48,15 @@ jobs:
           fi
           printf 'sha_short=%s\n' "${CI_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
-      - name: Check deployment configuration
+      - name: Check Docker Hub credentials
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
-          OPENSHIFT_NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
         run: |
-          for setting in DOCKERHUB_USERNAME DOCKERHUB_TOKEN KUBECONFIG_CONTENT OPENSHIFT_NAMESPACE; do
-            if [[ -z "${!setting}" ]]; then
-              echo "::error::Missing deployment setting: $setting"
-              missing=true
-            fi
-          done
-          [[ "${missing:-false}" == false ]]
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Add DOCKERHUB_USERNAME and DOCKERHUB_TOKEN to the production environment."
+            exit 1
+          fi
 
       - name: Sign in to Docker Hub
         uses: docker/login-action@v3
@@ -98,6 +97,10 @@ jobs:
         env:
           KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
         run: |
+          if [[ -z "$KUBECONFIG_CONTENT" || -z "$KUBE_NAMESPACE" ]]; then
+            echo "::error::Set the KUBECONFIG_CONTENT environment secret and OPENSHIFT_NAMESPACE repository variable."
+            exit 1
+          fi
           umask 077
           kubeconfig="$RUNNER_TEMP/fastapi-kubeconfig"
           printf '%s\n' "$KUBECONFIG_CONTENT" > "$kubeconfig"
@@ -208,7 +211,9 @@ jobs:
             curl --fail --silent --show-error --retry 6 --retry-all-errors \
               --retry-delay 2 --max-time 10 "$url/health"
             echo
-            curl --fail --silent --show-error --max-time 10 "$url/openapi.json" | jq '.info'
+            curl --fail --silent --show-error --max-time 10 "$url/openapi.json" | jq -e '.info'
+            curl --fail --silent --show-error --max-time 10 "$url/medicine"
+            echo
           fi
 
       - name: Diagnose a failed rollout
