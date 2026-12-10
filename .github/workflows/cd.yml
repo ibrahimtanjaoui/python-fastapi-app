@@ -1,0 +1,239 @@
+name: CD - Build, Infra & Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastapi-production
+  cancel-in-progress: false
+
+jobs:
+  docker-build-push:
+    name: Build & Push Image
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      image_tag: ${{ steps.meta.outputs.sha_short }}
+    steps:
+      - name: Checkout the commit validated by CI
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Get the seven-character image tag
+        id: meta
+        env:
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          git fetch --quiet --no-tags origin main
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$CI_SHA" ]]; then
+            echo "::error::A newer commit is already on main. This run cannot deploy an older revision."
+            exit 1
+          fi
+          printf 'sha_short=%s\n' "${CI_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Check deployment configuration
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
+          OPENSHIFT_NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+        run: |
+          for setting in DOCKERHUB_USERNAME DOCKERHUB_TOKEN KUBECONFIG_CONTENT OPENSHIFT_NAMESPACE; do
+            if [[ -z "${!setting}" ]]; then
+              echo "::error::Missing deployment setting: $setting"
+              missing=true
+            fi
+          done
+          [[ "${missing:-false}" == false ]]
+
+      - name: Sign in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and publish the image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:${{ steps.meta.outputs.sha_short }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/fastapi-app:latest
+
+  terraform-infra:
+    name: Terraform Infrastructure
+    needs: docker-build-push
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_namespace_name: ${{ vars.OPENSHIFT_NAMESPACE }}
+      KUBE_NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+    steps:
+      - name: Checkout the commit validated by CI
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
+        run: |
+          umask 077
+          kubeconfig="$RUNNER_TEMP/fastapi-kubeconfig"
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$kubeconfig"
+          printf 'KUBECONFIG=%s\nKUBE_CONFIG_PATH=%s\n' "$kubeconfig" "$kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Initialize the Kubernetes backend
+        run: terraform init -input=false
+
+      - name: Validate configuration
+        run: |
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Plan
+        run: terraform plan -input=false -lock-timeout=30s -out=tfplan
+
+      - name: Apply
+        run: terraform apply -input=false -lock-timeout=30s tfplan
+
+      - name: Verify persistent state
+        run: |
+          kubectl -n "$KUBE_NAMESPACE" get secret tfstate-default-fastapi-state \
+            -o custom-columns=NAME:.metadata.name,TYPE:.type
+          kubectl -n "$KUBE_NAMESPACE" get configmap fastapi-config
+
+  k8s-deploy:
+    name: Kubernetes Deployment
+    needs: [docker-build-push, terraform-infra]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+    steps:
+      - name: Checkout the commit validated by CI
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
+        run: |
+          umask 077
+          kubeconfig="$RUNNER_TEMP/fastapi-kubeconfig"
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$kubeconfig"
+          printf 'KUBECONFIG=%s\n' "$kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Record the previous deployment revision
+        id: previous
+        run: |
+          revision="$(kubectl -n "$NAMESPACE" get deployment fastapi-deployment \
+            --ignore-not-found -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')"
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Apply manifests with the published image tag
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
+        run: |
+          rendered="$RUNNER_TEMP/fastapi-deployment.yml"
+          kubectl set image --local -f k8s/deployment.yml \
+            "fastapi=docker.io/$DOCKERHUB_USERNAME/fastapi-app:$IMAGE_TAG" -o yaml > "$rendered"
+          kubectl -n "$NAMESPACE" apply -f k8s/service.yml -f "$rendered"
+          if [[ -f k8s/route.yml ]]; then
+            kubectl -n "$NAMESPACE" apply -f k8s/route.yml
+          fi
+          echo "Deployed image tag: $IMAGE_TAG"
+
+      - name: Rollout Status
+        id: rollout
+        run: kubectl -n "$NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s
+
+      - name: Smoke test through the Service
+        id: smoke
+        run: |
+          kubectl -n "$NAMESPACE" port-forward svc/fastapi-service 18080:80 >"$RUNNER_TEMP/fastapi-port-forward.log" 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+          service_url=http://127.0.0.1:18080
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --retry-delay 1 --max-time 5 "$service_url/health" || {
+              cat "$RUNNER_TEMP/fastapi-port-forward.log"
+              exit 1
+            }
+          echo
+          curl --fail --silent --show-error --max-time 5 "$service_url/"
+          echo
+
+      - name: Record deployment and test the public URL
+        run: |
+          kubectl -n "$NAMESPACE" get pods -l app=fastapi
+          kubectl -n "$NAMESPACE" rollout history deployment/fastapi-deployment
+          if [[ -f k8s/route.yml ]]; then
+            host="$(kubectl -n "$NAMESPACE" get route fastapi-route -o jsonpath='{.spec.host}')"
+            scheme=http
+            tls="$(kubectl -n "$NAMESPACE" get route fastapi-route -o jsonpath='{.spec.tls.termination}')"
+            if [[ "$tls" == edge ]]; then
+              scheme=https
+            fi
+            url="$scheme://$host"
+            printf 'Application: %s\n' "$url" | tee -a "$GITHUB_STEP_SUMMARY"
+            curl --fail --silent --show-error --retry 6 --retry-all-errors \
+              --retry-delay 2 --max-time 10 "$url/health"
+            echo
+            curl --fail --silent --show-error --max-time 10 "$url/openapi.json" | jq '.info'
+          fi
+
+      - name: Diagnose a failed rollout
+        if: failure() && (steps.rollout.outcome == 'failure' || steps.smoke.outcome == 'failure')
+        run: |
+          kubectl -n "$NAMESPACE" get pods -l app=fastapi
+          kubectl -n "$NAMESPACE" logs -l app=fastapi --all-containers --tail=20 || true
+          if [[ -f k8s/route.yml ]]; then
+            host="$(kubectl -n "$NAMESPACE" get route fastapi-route -o jsonpath='{.spec.host}')"
+            tls="$(kubectl -n "$NAMESPACE" get route fastapi-route -o jsonpath='{.spec.tls.termination}')"
+            scheme=http
+            if [[ "$tls" == edge ]]; then
+              scheme=https
+            fi
+            curl --fail --silent --show-error --max-time 10 "$scheme://$host/" || true
+            echo
+          fi
+
+      - name: Roll back to the previous revision
+        if: >-
+          failure() && steps.previous.outputs.revision != '' &&
+          (steps.rollout.outcome == 'failure' || steps.smoke.outcome == 'failure')
+        env:
+          PREVIOUS_REVISION: ${{ steps.previous.outputs.revision }}
+        run: |
+          kubectl -n "$NAMESPACE" rollout undo deployment/fastapi-deployment \
+            --to-revision="$PREVIOUS_REVISION"
+          kubectl -n "$NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s
