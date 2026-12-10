@@ -82,7 +82,15 @@ jobs:
 
       - name: Validate core resources and OpenShift Routes
         run: |
+          # The legacy Route schema marks fields filled by OpenShift as mandatory.
+          curl --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/garethr/openshift-json-schema/0248a51928a076297dbc0474b5286b271ec2d679/v4.1.0-standalone-strict/route.json \
+            -o "$RUNNER_TEMP/route-original.json"
+          jq '.required -= ["status"] |
+              .properties.spec.required -= ["host"] |
+              .properties.spec.properties.to.required -= ["weight"]' \
+            "$RUNNER_TEMP/route-original.json" > "$RUNNER_TEMP/route.json"
           "$RUNNER_TEMP/kubeconform" -strict -summary \
             -schema-location default \
-            -schema-location 'https://raw.githubusercontent.com/garethr/openshift-json-schema/master/v4.1.0-standalone-strict/{{ .ResourceKind }}.json' \
+            -schema-location "$RUNNER_TEMP/{{ .ResourceKind }}.json" \
             k8s/
