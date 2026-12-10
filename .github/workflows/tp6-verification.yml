@@ -1,0 +1,149 @@
+name: TP6 - Isolated Kubernetes verification
+
+on:
+  push:
+    branches: [tp6-verification]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify container, persistent state, rollout and rollback on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_namespace_name: fastapi-tp6
+      KUBE_NAMESPACE: fastapi-tp6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Build and start container with an arbitrary non-root UID
+        run: |
+          docker build -t fastapi-app:before .
+          container="$(docker run --detach --user 1000720000:0 -p 127.0.0.1:18081:8000 fastapi-app:before)"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:18081/health | tee "$RUNNER_TEMP/container-health.json"
+          jq -e '.ok == true' "$RUNNER_TEMP/container-health.json"
+          curl -fsS http://127.0.0.1:18081/docs >/dev/null
+
+      - name: Create an isolated Kubernetes project
+        run: |
+          if ! command -v kind >/dev/null; then
+            curl -fsSL https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+            chmod +x "$RUNNER_TEMP/kind"
+            echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+          export KUBECONFIG="$RUNNER_TEMP/fastapi-kubeconfig"
+          kind create cluster --name tp6 --wait 120s
+          kubectl create namespace "$KUBE_NAMESPACE"
+          printf 'KUBECONFIG=%s\nKUBE_CONFIG_PATH=%s\n' "$KUBECONFIG" "$KUBECONFIG" >> "$GITHUB_ENV"
+          kind load docker-image fastapi-app:before --name tp6
+
+      - name: Reproduce the conflict after losing local state
+        run: |
+          first="$RUNNER_TEMP/local-first"
+          second="$RUNNER_TEMP/local-second"
+          mkdir -p "$first" "$second"
+          sed '/^  backend "kubernetes" {$/,/^  }$/d' terraform/main.tf > "$first/main.tf"
+          cp "$first/main.tf" "$second/main.tf"
+          terraform -chdir="$first" init -input=false
+          terraform -chdir="$first" apply -input=false -auto-approve
+          terraform -chdir="$second" init -input=false
+          if terraform -chdir="$second" apply -input=false -auto-approve >"$RUNNER_TEMP/duplicate.log" 2>&1; then
+            echo 'Expected a ConfigMap conflict with fresh local state.'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/duplicate.log"
+          grep -i 'already exists' "$RUNNER_TEMP/duplicate.log"
+
+      - name: Verify that fresh runners recover the Kubernetes state
+        run: |
+          root="$RUNNER_TEMP/remote-first"
+          fresh="$RUNNER_TEMP/remote-fresh"
+          mkdir -p "$root" "$fresh"
+          cp terraform/main.tf "$root/"
+          cp terraform/main.tf "$fresh/"
+          terraform -chdir="$root" init -input=false
+          terraform -chdir="$root" import -input=false \
+            kubernetes_config_map.app_config "$KUBE_NAMESPACE/fastapi-config"
+          kubectl -n "$KUBE_NAMESPACE" get secret tfstate-default-fastapi-state \
+            -o custom-columns=NAME:.metadata.name,TYPE:.type
+          terraform -chdir="$fresh" init -input=false
+          terraform -chdir="$fresh" plan -input=false -detailed-exitcode
+          terraform -chdir="$fresh" plan -input=false -detailed-exitcode
+
+      - name: Deploy the original version and record its state
+        run: |
+          cat >"$RUNNER_TEMP/observe.sh" <<'BASH'
+          deploy_image() {
+            kubectl set image --local -f k8s/deployment.yml "fastapi=fastapi-app:$1" -o yaml \
+              | kubectl -n "$KUBE_NAMESPACE" apply -f -
+          }
+          api_get() (
+            kubectl -n "$KUBE_NAMESPACE" port-forward service/fastapi-service 18080:80 \
+              >"$RUNNER_TEMP/port-forward.log" 2>&1 &
+            forward_pid=$!
+            trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+            curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
+              "http://127.0.0.1:18080$1"
+          )
+          record_state() {
+            kubectl -n "$KUBE_NAMESPACE" get deployment fastapi-deployment \
+              -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+            kubectl -n "$KUBE_NAMESPACE" get pods -l app=fastapi
+            kubectl -n "$KUBE_NAMESPACE" rollout history deployment/fastapi-deployment
+          }
+          BASH
+          source "$RUNNER_TEMP/observe.sh"
+          kubectl -n "$KUBE_NAMESPACE" apply -f k8s/service.yml
+          deploy_image before
+          kubectl -n "$KUBE_NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s
+          api_get / | tee "$RUNNER_TEMP/before.json" | jq -e '.message == "the server is now active"'
+          record_state
+
+      - name: Verify an application update and an in-place ConfigMap change
+        run: |
+          source "$RUNNER_TEMP/observe.sh"
+          api_get /medicine | jq -e '.message == "medicine endpoint is active"'
+          fresh="$RUNNER_TEMP/remote-fresh"
+          sed -i 's/fastapi-starter/api-ibrahim/' "$fresh/main.tf"
+          terraform -chdir="$fresh" plan -input=false -out=tfplan | tee "$RUNNER_TEMP/configmap-plan.log"
+          grep -F '0 to add, 1 to change, 0 to destroy' "$RUNNER_TEMP/configmap-plan.log"
+          terraform -chdir="$fresh" apply -input=false tfplan
+          api_get /openapi.json | jq -e '.info.title == "fastapi-starter"'
+          sed -i 's/the server is now active/Bonjour de Ibrahim - version 2/' app/main.py
+          docker build -t fastapi-app:after .
+          kind load docker-image fastapi-app:after --name tp6
+          deploy_image after
+          kubectl -n "$KUBE_NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s
+          api_get / | jq -e '.message == "Bonjour de Ibrahim - version 2"'
+          api_get /openapi.json | jq -er '.info.title | select(. == "api-ibrahim")'
+          record_state
+
+      - name: Verify availability during a failed rollout and rollback
+        run: |
+          source "$RUNNER_TEMP/observe.sh"
+          previous="$(kubectl -n "$KUBE_NAMESPACE" get deployment fastapi-deployment \
+            -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')"
+          sed 's/app.main:app/app.mainn:app/' Dockerfile | docker build -f - -t fastapi-app:broken .
+          kind load docker-image fastapi-app:broken --name tp6
+          deploy_image broken
+          if kubectl -n "$KUBE_NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s; then
+            echo 'The deliberately broken image unexpectedly became Ready.'
+            exit 1
+          fi
+          kubectl -n "$KUBE_NAMESPACE" get pods -l app=fastapi
+          kubectl -n "$KUBE_NAMESPACE" logs -l app=fastapi --all-containers --tail=20 | tee "$RUNNER_TEMP/pod-failure.log"
+          grep -F app.mainn "$RUNNER_TEMP/pod-failure.log"
+          api_get / | jq -e '.message == "Bonjour de Ibrahim - version 2"'
+          kubectl -n "$KUBE_NAMESPACE" rollout undo deployment/fastapi-deployment --to-revision="$previous"
+          kubectl -n "$KUBE_NAMESPACE" rollout status deployment/fastapi-deployment --timeout=120s
+          api_get /health | jq -e '.ok == true'
+          record_state
