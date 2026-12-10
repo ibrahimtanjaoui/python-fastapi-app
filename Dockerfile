@@ -16,4 +16,4 @@ RUN adduser --uid 10001 --disabled-password --gecos "" appuser \
 USER 10001
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.mainn:app", "--host", "0.0.0.0", "--port", "8000"]
